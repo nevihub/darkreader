@@ -12,7 +12,7 @@ import {iterateCSSDeclarations} from './css-rules';
 import {getImageDetails} from './image';
 import {getModifiableCSSDeclaration} from './modify-css';
 import type {CSSVariableModifier, ModifiedVarDeclaration} from './variables';
-import {variablesStore} from './variables';
+import {hasSiteCustomProperties, variablesStore} from './variables';
 
 declare const __PLUS__: boolean;
 
@@ -283,6 +283,7 @@ export function stopWatchingForInlineStyles(): void {
     treeObservers.clear();
     attrObservers.clear();
     inlineStringValueCache.clear();
+    pendingSVGFillMeasurements = [];
     inlineStyleCache = new WeakMap();
     svgInversionCache = new WeakSet();
     svgAnalysisConditionCache = new WeakMap();
@@ -362,6 +363,51 @@ function getSVGElementRoot(svgElement: SVGElement): SVGSVGElement | null {
     const root = getSVGElementRoot(parent!);
     svgNodesRoots.set(svgElement, root);
     return root;
+}
+
+// Returns `null` if the element is not inside an SVG root.
+// Only reads layout, never writes styles.
+function measureSVGFillIsBackground(element: SVGElement): boolean | null {
+    const root = getSVGElementRoot(element);
+    if (!root) {
+        return null;
+    }
+    let isSVGSmall: boolean;
+    if (svgRootSizeTestResults.has(root)) {
+        isSVGSmall = svgRootSizeTestResults.get(root)!;
+    } else {
+        const svgBounds = root.getBoundingClientRect();
+        isSVGSmall = svgBounds.width * svgBounds.height <= SMALL_SVG_THRESHOLD ** 2;
+        svgRootSizeTestResults.set(root, isSVGSmall);
+    }
+    if (isSVGSmall) {
+        return false;
+    }
+    const {width, height} = element.getBoundingClientRect();
+    return width > SMALL_SVG_THRESHOLD || height > SMALL_SVG_THRESHOLD;
+}
+
+let pendingSVGFillMeasurements: Array<{element: SVGElement; apply: (isBg: boolean) => void}> = [];
+
+function flushSVGFillMeasurements() {
+    const batch = pendingSVGFillMeasurements;
+    pendingSVGFillMeasurements = [];
+    // Read phase: a single style/layout pass serves every measurement
+    const results = batch.map(({element}) => measureSVGFillIsBackground(element));
+    // Write phase
+    batch.forEach(({apply}, i) => {
+        const isBg = results[i];
+        if (isBg != null) {
+            apply(isBg);
+        }
+    });
+}
+
+function queueSVGFillMeasurement(element: SVGElement, apply: (isBg: boolean) => void) {
+    if (pendingSVGFillMeasurements.length === 0) {
+        queueMicrotask(flushSVGFillMeasurements);
+    }
+    pendingSVGFillMeasurements.push({element, apply});
 }
 
 const inlineStringValueCache = new Map<string, Map<string, string>>();
@@ -600,29 +646,16 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
                     // the DOM is not in the `complete` readystate, it will cause the layout to be drawn
                     // and it will cause a layout of unstyled content which results in white flashes.
                     // Therefore, check if the DOM is at the `complete` readystate.
+                    // Measurements are batched, so that all reads happen before all writes;
+                    // otherwise every SVG element would force a separate style recalculation.
                     const handleSVGElement = () => {
-                        let isSVGSmall = false;
-                        const root = getSVGElementRoot(element);
-                        if (!root) {
-                            return;
-                        }
-                        if (svgRootSizeTestResults.has(root)) {
-                            isSVGSmall = svgRootSizeTestResults.get(root)!;
-                        } else {
-                            const svgBounds = root.getBoundingClientRect();
-                            isSVGSmall = svgBounds.width * svgBounds.height <= SMALL_SVG_THRESHOLD ** 2;
-                            svgRootSizeTestResults.set(root, isSVGSmall);
-                        }
-                        let isBg: boolean;
-                        if (isSVGSmall) {
-                            isBg = false;
-                        } else {
-                            const {width, height} = element.getBoundingClientRect();
-                            isBg = (width > SMALL_SVG_THRESHOLD || height > SMALL_SVG_THRESHOLD);
-                        }
-                        overrideValue('fill', '', 'fill', isBg ? 'background-color' : 'color', value, value);
+                        queueSVGFillMeasurement(element, (isBg) => {
+                            overrideValue('fill', '', 'fill', isBg ? 'background-color' : 'color', value, value);
+                        });
                     };
 
+                    // The fill override is applied later, so don't reset it meanwhile
+                    unsetProps.delete('fill');
                     if (isReadyStateComplete()) {
                         handleSVGElement();
                     } else {
@@ -675,7 +708,7 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
         overrideValue('style', 'fill', 'fill', 'color', value, value);
     }
 
-    if (element.getAttribute('style')?.includes('--')) {
+    if (hasSiteCustomProperties(element.getAttribute('style'))) {
         variablesStore.addInlineStyleForMatching(element.style);
     }
 

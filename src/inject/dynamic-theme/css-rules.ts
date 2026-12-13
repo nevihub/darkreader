@@ -80,8 +80,42 @@ const shorthandVarDepPropRegexps = isSafari ? shorthandVarDependantProperties.ma
     return [prop, regexp] as [string, RegExp];
 }) : null;
 
-export function iterateCSSDeclarations(style: CSSStyleDeclaration, iterate: (property: string, value: string) => void): void {
+type CSSDeclarationEntry = [property: string, value: string];
+
+// Stylesheet rules are inspected more than once (variables store, stylesheet modifier,
+// re-renders), and enumerating every longhand via getPropertyValue() is expensive.
+// Entries are reused only while the rule's serialized text is unchanged,
+// so CSSOM modifications invalidate the cache.
+const ruleDeclarationsCache = new WeakMap<CSSStyleDeclaration, {cssText: string; entries: CSSDeclarationEntry[]}>();
+
+export function iterateCSSDeclarations(
+    style: CSSStyleDeclaration,
+    iterate: (property: string, value: string) => void,
+    shouldIterate?: (cssText: string) => boolean,
+): void {
     const cssText = style.cssText;
+    if (shouldIterate && !shouldIterate(cssText)) {
+        return;
+    }
+    // Inline styles are not cached: they are modified while being iterated
+    if (!style.parentRule) {
+        collectCSSDeclarations(style, cssText, iterate);
+        return;
+    }
+    let cached = ruleDeclarationsCache.get(style);
+    if (!cached || cached.cssText !== cssText) {
+        const entries: CSSDeclarationEntry[] = [];
+        collectCSSDeclarations(style, cssText, (property, value) => entries.push([property, value]));
+        cached = {cssText, entries};
+        ruleDeclarationsCache.set(style, cached);
+    }
+    const entries = cached.entries;
+    for (let i = 0, len = entries.length; i < len; i++) {
+        iterate(entries[i][0], entries[i][1]);
+    }
+}
+
+function collectCSSDeclarations(style: CSSStyleDeclaration, cssText: string, iterate: (property: string, value: string) => void): void {
     if (cssText.includes('var(')) {
         if (isSafari) {
             // Safari doesn't show shorthand properties' values

@@ -26,7 +26,7 @@ import type {FilterSelectorsCollection} from './selectors';
 import type {StyleElement, StyleManager} from './style-manager';
 import {manageStyle, getManageableStyles, cleanLoadingLinks, setIgnoredCSSURLs} from './style-manager';
 import {injectProxy} from './stylesheet-proxy';
-import {variablesStore} from './variables';
+import {hasSiteCustomProperties, variablesStore} from './variables';
 import {watchForStyleChanges, stopWatchingForStyleChanges} from './watch';
 
 export {createFallbackFactory} from './modify-css';
@@ -589,7 +589,7 @@ function watchForUpdates() {
         overrideInlineStyle(element, theme!, ignoredInlineSelectors, ignoredImageAnalysisSelectors);
         if (element === document.documentElement) {
             const styleAttr = element.getAttribute('style') || '';
-            if (styleAttr.includes('--')) {
+            if (hasSiteCustomProperties(styleAttr)) {
                 variablesStore.matchVariablesAndDependents();
                 updateRootVars();
             }

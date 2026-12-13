@@ -451,13 +451,13 @@ export class VariablesStore {
             if (isVarDependant(value)) {
                 this.inspectVarDependant(property, value);
             }
-        });
+        }, mayContainVariables);
     }
 
     private shouldProcessRootVariables() {
         return (
             this.rulesQueue.size > 0 &&
-            document.documentElement.getAttribute('style')?.includes('--')
+            hasSiteCustomProperties(document.documentElement.getAttribute('style'))
         );
     }
 
@@ -787,6 +787,22 @@ function wrapBorderColorVariableName(name: string) {
 
 function wrapBgImgVariableName(name: string) {
     return `--darkreader-bgimg${name}`;
+}
+
+// Checks for custom properties other than the ones Dark Reader adds itself
+// (--darkreader-inline-*, etc.). Otherwise, every element with an overridden
+// inline style would be queued for variables matching.
+const siteCustomPropertyRegex = /--(?!darkreader-)/;
+
+export function hasSiteCustomProperties(styleText: string | null | undefined): boolean {
+    return styleText ? siteCustomPropertyRegex.test(styleText) : false;
+}
+
+// Custom property definitions (--x) and var(--x) references both contain "--".
+// ": ;" marks Chromium's empty shorthand bug, where the var() value
+// can only be recovered from the source text, so such rules are inspected too.
+function mayContainVariables(cssText: string) {
+    return cssText.includes('--') || cssText.includes(': ;');
 }
 
 function isVariable(property: string) {
