@@ -289,6 +289,7 @@ function deepWatchForInlineStyles(
 
 export function stopWatchingForInlineStyles(): void {
     asyncCancelled = true;
+    stopDeferredInlineStyles();
     treeObservers.forEach((o) => o.disconnect());
     attrObservers.forEach((o) => o.disconnect());
     treeObservers.clear();
@@ -371,7 +372,9 @@ const SVG_NS = 'http://www.w3.org/2000/svg';
 
 // Pre-measures SVG roots and (for large SVGs) their [fill] descendants in a single
 // read-only pass before Dark Reader mutates any styles, avoiding forced synchronous layouts.
-export function premeasureSVGFills(root: Document | Element | ShadowRoot): void {
+// When `viewportOnly` is true on large pages, off-screen SVGs are skipped so they can be
+// measured lazily when they approach the viewport or during idle chunks.
+export function premeasureSVGFills(root: Document | Element | ShadowRoot, viewportOnly = false): void {
     if (!isReadyStateComplete()) {
         return;
     }
@@ -400,15 +403,27 @@ export function premeasureSVGFills(root: Document | Element | ShadowRoot): void 
         }
         return;
     }
+    const maxY = viewportOnly ? (window.innerHeight + VIEWPORT_PRELOAD_MARGIN) : Infinity;
+    const minY = viewportOnly ? -200 : -Infinity;
     for (let i = 0; i < len; i++) {
         const svg = svgs[i] as SVGSVGElement;
         let isSmall = svgRootSizeTestResults.get(svg);
+        let bounds: DOMRect | null = null;
         if (isSmall === undefined) {
-            const bounds = svg.getBoundingClientRect();
+            bounds = svg.getBoundingClientRect();
+            if (viewportOnly && (bounds.top > maxY || bounds.bottom < minY)) {
+                continue;
+            }
             isSmall = bounds.width * bounds.height <= SMALL_SVG_THRESHOLD ** 2;
             svgRootSizeTestResults.set(svg, isSmall);
         }
         if (!isSmall) {
+            if (viewportOnly && !bounds) {
+                bounds = svg.getBoundingClientRect();
+                if (bounds.top > maxY || bounds.bottom < minY) {
+                    continue;
+                }
+            }
             const filled = svg.querySelectorAll('[fill]');
             for (let j = 0, flen = filled.length; j < flen; j++) {
                 const el = filled[j] as SVGElement;
@@ -419,6 +434,252 @@ export function premeasureSVGFills(root: Document | Element | ShadowRoot): void 
             }
         }
     }
+}
+
+const VIEWPORT_FIRST_THRESHOLD = 250;
+const VIEWPORT_PRELOAD_MARGIN = 600;
+const IDLE_CHUNK_SIZE = 150;
+
+let deferredQueue: HTMLElement[] = [];
+let deferredIdleId: number | null = null;
+let deferredTimeoutId: ReturnType<typeof setTimeout> | null = null;
+let deferredScrollFrameId: number | null = null;
+let deferredScrollHandler: (() => void) | null = null;
+let deferredApply: ((el: HTMLElement) => void) | null = null;
+let precomputedVisibleInlineElements: WeakSet<Element> | null = null;
+
+// Runs before Dark Reader injects any stylesheets (while layout is still clean)
+// to measure visible SVGs and identify which inline-styled elements are near the viewport.
+export function prepareViewportInlineStyles(root: Document): void {
+    precomputedVisibleInlineElements = null;
+    if (!isReadyStateComplete()) {
+        premeasureSVGFills(root, false);
+        return;
+    }
+    const maxY = window.innerHeight + VIEWPORT_PRELOAD_MARGIN;
+    const minY = -200;
+    const elements = root.querySelectorAll(INLINE_STYLE_SELECTOR);
+    const len = elements.length;
+    if (len <= VIEWPORT_FIRST_THRESHOLD) {
+        premeasureSVGFills(root, false);
+        return;
+    }
+    premeasureSVGFills(root, true);
+    const visible = new WeakSet<Element>();
+    for (let i = 0; i < len; i++) {
+        const el = elements[i];
+        if (el === root.documentElement || el === root.body) {
+            visible.add(el);
+            continue;
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= maxY && rect.bottom >= minY) {
+            visible.add(el);
+        }
+    }
+    precomputedVisibleInlineElements = visible;
+}
+
+function stopDeferredInlineStyles(): void {
+    if (deferredScrollHandler) {
+        window.removeEventListener('scroll', deferredScrollHandler, true);
+        deferredScrollHandler = null;
+    }
+    if (deferredScrollFrameId !== null) {
+        cancelAnimationFrame(deferredScrollFrameId);
+        deferredScrollFrameId = null;
+    }
+    if (deferredIdleId !== null && typeof cancelIdleCallback === 'function') {
+        cancelIdleCallback(deferredIdleId);
+        deferredIdleId = null;
+    }
+    if (deferredTimeoutId !== null) {
+        clearTimeout(deferredTimeoutId);
+        deferredTimeoutId = null;
+    }
+    deferredQueue = [];
+    deferredApply = null;
+}
+
+function premeasureBatchSVGs(batch: HTMLElement[]): void {
+    if (!isReadyStateComplete()) {
+        return;
+    }
+    for (let i = 0, len = batch.length; i < len; i++) {
+        const el = batch[i];
+        if (el instanceof SVGElement && el.hasAttribute('fill') && !(el instanceof SVGTextElement)) {
+            const root = getSVGElementRoot(el);
+            if (!root) {
+                continue;
+            }
+            let isSmall = svgRootSizeTestResults.get(root);
+            if (isSmall === undefined) {
+                const bounds = root.getBoundingClientRect();
+                isSmall = bounds.width * bounds.height <= SMALL_SVG_THRESHOLD ** 2;
+                svgRootSizeTestResults.set(root, isSmall);
+            }
+            if (!isSmall && !svgElementIsBgCache.has(el)) {
+                const {width, height} = el.getBoundingClientRect();
+                svgElementIsBgCache.set(el, width > SMALL_SVG_THRESHOLD || height > SMALL_SVG_THRESHOLD);
+            }
+        }
+    }
+}
+
+function flushVisibleDeferredOnScroll(): void {
+    deferredScrollFrameId = null;
+    const apply = deferredApply;
+    if (!apply || deferredQueue.length === 0) {
+        stopDeferredInlineStyles();
+        return;
+    }
+    const maxY = window.innerHeight + VIEWPORT_PRELOAD_MARGIN;
+    const minY = -200;
+    const visibleBatch: HTMLElement[] = [];
+    const remaining: HTMLElement[] = [];
+    // Read phase
+    for (let i = 0, len = deferredQueue.length; i < len; i++) {
+        const el = deferredQueue[i];
+        if (!el.isConnected) {
+            continue;
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= maxY && rect.bottom >= minY) {
+            visibleBatch.push(el);
+        } else {
+            remaining.push(el);
+        }
+    }
+    deferredQueue = remaining;
+    // Write phase
+    if (visibleBatch.length > 0) {
+        premeasureBatchSVGs(visibleBatch);
+        for (let i = 0, len = visibleBatch.length; i < len; i++) {
+            apply(visibleBatch[i]);
+        }
+        variablesStore.matchVariablesAndDependents();
+    }
+    if (deferredQueue.length === 0) {
+        stopDeferredInlineStyles();
+    }
+}
+
+function scheduleDeferredIdleDrain(): void {
+    if (deferredQueue.length === 0 || !deferredApply) {
+        stopDeferredInlineStyles();
+        return;
+    }
+    const runChunk = (deadline?: IdleDeadline) => {
+        deferredIdleId = null;
+        deferredTimeoutId = null;
+        const apply = deferredApply;
+        if (!apply || deferredQueue.length === 0) {
+            stopDeferredInlineStyles();
+            return;
+        }
+        const batch: HTMLElement[] = [];
+        while (deferredQueue.length > 0 && batch.length < IDLE_CHUNK_SIZE) {
+            const el = deferredQueue.pop()!;
+            if (el.isConnected) {
+                batch.push(el);
+            }
+            if (deadline && batch.length >= 32 && deadline.timeRemaining() < 3) {
+                break;
+            }
+        }
+        if (batch.length > 0) {
+            // Read SVG bounds for this chunk before mutating styles in the chunk
+            premeasureBatchSVGs(batch);
+            for (let i = 0, len = batch.length; i < len; i++) {
+                apply(batch[i]);
+            }
+            variablesStore.matchVariablesAndDependents();
+        }
+        if (deferredQueue.length > 0) {
+            scheduleDeferredIdleDrain();
+        } else {
+            stopDeferredInlineStyles();
+        }
+    };
+
+    if (typeof requestIdleCallback === 'function') {
+        deferredIdleId = requestIdleCallback(runChunk, {timeout: 250});
+    } else {
+        deferredTimeoutId = setTimeout(() => runChunk(), 16);
+    }
+}
+
+// Themes elements near the viewport synchronously, and defers off-screen elements
+// to idle background chunks + a passive scroll listener that prioritizes anything scrolled into view.
+export function overrideInlineStylesViewportFirst(
+    elements: HTMLElement[],
+    theme: Theme,
+    ignoreInlineSelectors: string[],
+    ignoreImageSelectors: string[],
+): void {
+    stopDeferredInlineStyles();
+    const len = elements.length;
+    if (len <= VIEWPORT_FIRST_THRESHOLD) {
+        for (let i = 0; i < len; i++) {
+            overrideInlineStyle(elements[i], theme, ignoreInlineSelectors, ignoreImageSelectors);
+        }
+        return;
+    }
+
+    const apply = (el: HTMLElement) => overrideInlineStyle(el, theme, ignoreInlineSelectors, ignoreImageSelectors);
+    const precomputed = precomputedVisibleInlineElements;
+    precomputedVisibleInlineElements = null;
+
+    // Partition visible vs off-screen (using clean-layout precomputed set when available)
+    const immediate: HTMLElement[] = [];
+    const deferred: HTMLElement[] = [];
+    if (precomputed) {
+        for (let i = 0; i < len; i++) {
+            const el = elements[i];
+            if (el === document.documentElement || el === document.body || precomputed.has(el)) {
+                immediate.push(el);
+            } else {
+                deferred.push(el);
+            }
+        }
+    } else {
+        const maxY = window.innerHeight + VIEWPORT_PRELOAD_MARGIN;
+        const minY = -200;
+        for (let i = 0; i < len; i++) {
+            const el = elements[i];
+            if (el === document.documentElement || el === document.body) {
+                immediate.push(el);
+                continue;
+            }
+            const rect = el.getBoundingClientRect();
+            if (rect.top <= maxY && rect.bottom >= minY) {
+                immediate.push(el);
+            } else {
+                deferred.push(el);
+            }
+        }
+    }
+
+    // Write phase for visible elements
+    for (let i = 0, ilen = immediate.length; i < ilen; i++) {
+        apply(immediate[i]);
+    }
+
+    if (deferred.length === 0) {
+        return;
+    }
+
+    deferredApply = apply;
+    // Reverse so pop() processes top-to-bottom in document order
+    deferredQueue = deferred.reverse();
+
+    deferredScrollHandler = () => {
+        if (deferredScrollFrameId === null) {
+            deferredScrollFrameId = requestAnimationFrame(flushVisibleDeferredOnScroll);
+        }
+    };
+    window.addEventListener('scroll', deferredScrollHandler, {passive: true, capture: true});
+    scheduleDeferredIdleDrain();
 }
 
 function getSVGElementRoot(svgElement: SVGElement): SVGSVGElement | null {

@@ -17,7 +17,7 @@ import {createAdoptedStyleSheetOverride, canHaveAdoptedStyleSheets} from './adop
 import {beginStyleCSSTextCache, endStyleCSSTextCache} from './css-rules';
 import {combineFixes, findRelevantFix} from './fixes';
 import {getStyleInjectionMode, injectStyleAway, removeStyleContainer} from './injection';
-import {overrideInlineStyle, premeasureSVGFills, getInlineOverrideStyle, watchForInlineStyles, stopWatchingForInlineStyles, INLINE_STYLE_SELECTOR} from './inline-style';
+import {overrideInlineStyle, overrideInlineStylesViewportFirst, prepareViewportInlineStyles, getInlineOverrideStyle, watchForInlineStyles, stopWatchingForInlineStyles, INLINE_STYLE_SELECTOR} from './inline-style';
 import {changeMetaThemeColorWhenAvailable, restoreMetaThemeColor} from './meta-theme-color';
 import {modifyBackgroundColor, modifyBorderColor, modifyForegroundColor} from './modify-colors';
 import {getModifiedUserAgentStyle, getModifiedFallbackStyle, cleanModificationCache, getSelectionColor, setFilterSelectorHandler} from './modify-css';
@@ -456,7 +456,7 @@ function createDynamicStyleOverrides() {
             push(inlineStyleElements, elements);
         }
     });
-    inlineStyleElements.forEach((el: HTMLElement) => overrideInlineStyle(el, theme!, ignoredInlineSelectors, ignoredImageAnalysisSelectors));
+    overrideInlineStylesViewportFirst(inlineStyleElements, theme!, ignoredInlineSelectors, ignoredImageAnalysisSelectors);
     handleAdoptedStyleSheets(document);
     variablesStore.matchVariablesAndDependents();
 
@@ -531,9 +531,9 @@ function runDynamicStyle() {
 }
 
 function createThemeAndWatchForUpdates() {
-    // Measure SVG sizes before injecting any stylesheets, while layout is still clean.
-    // Dark Reader only changes colors (never geometry), so these bounds stay valid.
-    premeasureSVGFills(document);
+    // Measure visible SVG sizes and identify viewport elements before injecting any
+    // stylesheets, while layout is still clean.
+    prepareViewportInlineStyles(document);
     createStaticStyleOverrides();
 
     if (!documentIsVisible() && !theme!.immediateModify) {
