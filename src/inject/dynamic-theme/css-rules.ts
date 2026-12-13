@@ -1,8 +1,29 @@
-import {forEach} from '../../utils/array';
 import {isContainerRuleSupported, isLayerRuleSupported, isSafari} from '../../utils/platform';
 import {escapeRegExpSpecialChars} from '../../utils/text';
 import {parseURL, getAbsoluteURL} from '../../utils/url';
 import {logInfo, logWarn} from '../utils/log';
+
+// Transient cache of rule.style.cssText populated during variables collection
+// and consumed by stylesheet modification within the same synchronous pass.
+let transientStyleCSSTextCache: WeakMap<CSSStyleRule, string> | null = null;
+
+export function beginStyleCSSTextCache(): void {
+    transientStyleCSSTextCache = new WeakMap();
+}
+
+export function endStyleCSSTextCache(): void {
+    transientStyleCSSTextCache = null;
+}
+
+export function setCachedStyleCSSText(rule: CSSStyleRule, cssText: string): void {
+    if (transientStyleCSSTextCache) {
+        transientStyleCSSTextCache.set(rule, cssText);
+    }
+}
+
+export function getCachedStyleCSSText(rule: CSSStyleRule): string | undefined {
+    return transientStyleCSSTextCache?.get(rule);
+}
 
 export function iterateCSSRules(
     rules: CSSRuleList | CSSRule[] | Set<CSSRule>,
@@ -10,7 +31,7 @@ export function iterateCSSRules(
     onImportError?: () => void,
     importedSheets = new Set<CSSStyleSheet>()
 ): void {
-    forEach(rules, (rule) => {
+    const handleRule = (rule: CSSRule) => {
         if (isStyleRule(rule)) {
             iterate(rule);
             if (rule.cssRules?.length > 0) {
@@ -46,7 +67,14 @@ export function iterateCSSRules(
         } else {
             logWarn(`CSSRule type not supported`, rule);
         }
-    });
+    };
+    if (rules instanceof Set) {
+        rules.forEach(handleRule);
+    } else {
+        for (let i = 0, len = rules.length; i < len; i++) {
+            handleRule(rules[i]);
+        }
+    }
 }
 
 export const ignoredMedia = [
@@ -88,12 +116,172 @@ type CSSDeclarationEntry = [property: string, value: string];
 // so CSSOM modifications invalidate the cache.
 const ruleDeclarationsCache = new WeakMap<CSSStyleDeclaration, {cssText: string; entries: CSSDeclarationEntry[]}>();
 
+// Only properties that Dark Reader's variables store, stylesheet modifier,
+// or inline style handler can inspect or modify.
+function isRelevantCSSProperty(property: string, hasVar: boolean): boolean {
+    if (property.charCodeAt(0) === 45 && property.charCodeAt(1) === 45) {
+        return true; // '--*' custom property
+    }
+    if (
+        property.includes('color') ||
+        property === 'fill' ||
+        property === 'stroke' ||
+        property === 'background-image' ||
+        property === 'list-style-image' ||
+        property.includes('shadow') ||
+        property === 'background-clip' ||
+        property === 'background-position' ||
+        property === 'background-repeat' ||
+        property === 'background-size'
+    ) {
+        return true;
+    }
+    if (hasVar && (
+        property.startsWith('background') ||
+        property.startsWith('border') ||
+        property.startsWith('outline')
+    )) {
+        return true;
+    }
+    return false;
+}
+
+// Shorthands that expand to color/image/shadow longhands in CSSStyleDeclaration
+// and therefore cannot be parsed purely as single declarations from cssText.
+const expandableShorthands = new Set([
+    'background',
+    'border',
+    'border-top',
+    'border-right',
+    'border-bottom',
+    'border-left',
+    'border-color',
+    'border-block',
+    'border-inline',
+    'border-block-start',
+    'border-block-end',
+    'border-inline-start',
+    'border-inline-end',
+    'border-block-color',
+    'border-inline-color',
+    'outline',
+    'column-rule',
+    'text-decoration',
+    'text-emphasis',
+    'list-style',
+    '-webkit-text-stroke',
+    'all',
+]);
+
+const simpleBorderColorRegex = /^\S+\s+(?:solid|dashed|dotted|double|groove|ridge|inset|outset)\s+(rgba?\([^)]+\))$/;
+
+// Fast pure-JS declaration parser for normalized `style.cssText`.
+// Returns false if the rule contains syntax/shorthands that require CSSOM longhand enumeration.
+function tryParseSimpleCSSText(
+    style: CSSStyleDeclaration,
+    cssText: string,
+    hasVar: boolean,
+    iterate: (property: string, value: string) => void,
+): boolean {
+    if (
+        cssText.includes('"') ||
+        cssText.includes("'") ||
+        cssText.includes('url(') ||
+        cssText.includes(': ;')
+    ) {
+        return false;
+    }
+    const parsed: CSSDeclarationEntry[] = [];
+    const len = cssText.length;
+    let pos = 0;
+    while (pos < len) {
+        while (pos < len && cssText.charCodeAt(pos) <= 32) {
+            pos++;
+        }
+        if (pos >= len) {
+            break;
+        }
+        const colon = cssText.indexOf(':', pos);
+        if (colon === -1) {
+            return false;
+        }
+        const prop = cssText.slice(pos, colon).trim();
+        let semi = cssText.indexOf(';', colon + 1);
+        if (semi === -1) {
+            semi = len;
+        }
+        // If there are parentheses before the semicolon, ensure they're balanced
+        let valStart = colon + 1;
+        while (valStart < semi && cssText.charCodeAt(valStart) <= 32) {
+            valStart++;
+        }
+        let valEnd = semi;
+        while (valEnd > valStart && cssText.charCodeAt(valEnd - 1) <= 32) {
+            valEnd--;
+        }
+        let val = cssText.slice(valStart, valEnd);
+        if (val.includes('(') && !val.includes(')')) {
+            return false;
+        }
+        if (val.endsWith('!important')) {
+            val = val.slice(0, -10).trim();
+        }
+        pos = semi + 1;
+        if (!val) {
+            continue;
+        }
+        if (prop === 'border' && !hasVar) {
+            const borderMatch = simpleBorderColorRegex.exec(val);
+            if (borderMatch) {
+                const c = borderMatch[1];
+                parsed.push(['border-top-color', c], ['border-right-color', c], ['border-bottom-color', c], ['border-left-color', c]);
+                continue;
+            }
+            const topColor = style.getPropertyValue('border-top-color').trim();
+            const rightColor = style.getPropertyValue('border-right-color').trim();
+            const bottomColor = style.getPropertyValue('border-bottom-color').trim();
+            const leftColor = style.getPropertyValue('border-left-color').trim();
+            if (topColor) {
+                parsed.push(['border-top-color', topColor]);
+            }
+            if (rightColor) {
+                parsed.push(['border-right-color', rightColor]);
+            }
+            if (bottomColor) {
+                parsed.push(['border-bottom-color', bottomColor]);
+            }
+            if (leftColor) {
+                parsed.push(['border-left-color', leftColor]);
+            }
+            continue;
+        }
+        if (expandableShorthands.has(prop)) {
+            if (hasVar && prop === 'background' && val.includes('var(')) {
+                parsed.push([prop, val]);
+                continue;
+            }
+            return false;
+        }
+        if (isRelevantCSSProperty(prop, hasVar)) {
+            parsed.push([prop, val]);
+        }
+    }
+    for (let i = 0, n = parsed.length; i < n; i++) {
+        iterate(parsed[i][0], parsed[i][1]);
+    }
+    return true;
+}
+
 export function iterateCSSDeclarations(
     style: CSSStyleDeclaration,
     iterate: (property: string, value: string) => void,
     shouldIterate?: (cssText: string) => boolean,
+    preloadedCSSText?: string,
 ): void {
-    const cssText = style.cssText;
+    const cssText = preloadedCSSText !== undefined ? preloadedCSSText : style.cssText;
+    if (!cssText) {
+        return;
+    }
     if (shouldIterate && !shouldIterate(cssText)) {
         return;
     }
@@ -116,23 +304,32 @@ export function iterateCSSDeclarations(
 }
 
 function collectCSSDeclarations(style: CSSStyleDeclaration, cssText: string, iterate: (property: string, value: string) => void): void {
-    if (cssText.includes('var(')) {
+    const hasVar = cssText.includes('var(');
+    if (tryParseSimpleCSSText(style, cssText, hasVar, iterate)) {
+        return;
+    }
+    if (hasVar) {
         if (isSafari) {
             // Safari doesn't show shorthand properties' values
             shorthandVarDepPropRegexps!.forEach(([prop, regexp]) => {
-                const match = cssText.match(regexp);
-                if (match && match[1]) {
-                    const val = match[1].trim();
-                    iterate(prop, val);
+                if (cssText.includes(prop)) {
+                    const match = cssText.match(regexp);
+                    if (match && match[1]) {
+                        const val = match[1].trim();
+                        iterate(prop, val);
+                    }
                 }
             });
         } else {
-            shorthandVarDependantProperties.forEach((prop) => {
-                const val = style.getPropertyValue(prop);
-                if (val && val.includes('var(')) {
-                    iterate(prop, val);
+            for (let i = 0, len = shorthandVarDependantProperties.length; i < len; i++) {
+                const prop = shorthandVarDependantProperties[i];
+                if (cssText.includes(prop)) {
+                    const val = style.getPropertyValue(prop);
+                    if (val && val.includes('var(')) {
+                        iterate(prop, val);
+                    }
                 }
-            });
+            }
         }
     }
 
@@ -148,13 +345,17 @@ function collectCSSDeclarations(style: CSSStyleDeclaration, cssText: string, ite
         handleEmptyShorthand('border', style, iterate);
     }
 
-    forEach(style, (property) => {
+    for (let i = 0, len = style.length; i < len; i++) {
+        const property = style[i];
+        if (!isRelevantCSSProperty(property, hasVar)) {
+            continue;
+        }
         const value = style.getPropertyValue(property).trim();
         if (!value) {
-            return;
+            continue;
         }
         iterate(property, value);
-    });
+    }
 }
 
 // `rule.cssText` fails when the rule has both
@@ -230,11 +431,13 @@ export function isStyleRule(rule: CSSRule | null): rule is CSSStyleRule {
     if (!rule) {
         return false;
     }
+    if (rule.type === 1) {
+        return true;
+    }
     if (styleRules.has(rule)) {
         return true;
     }
-    // Duck typing is faster than instanceof
-    // https://jsben.ch/B0eLa
+    // Duck typing fallback for synthetic rule objects
     if ((rule as CSSStyleRule).selectorText) {
         styleRules.add(rule);
         return true;

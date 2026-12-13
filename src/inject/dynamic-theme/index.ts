@@ -14,9 +14,10 @@ import {logInfo, logWarn} from '../utils/log';
 
 import type {AdoptedStyleSheetManager} from './adopted-style-manger';
 import {createAdoptedStyleSheetOverride, canHaveAdoptedStyleSheets} from './adopted-style-manger';
+import {beginStyleCSSTextCache, endStyleCSSTextCache} from './css-rules';
 import {combineFixes, findRelevantFix} from './fixes';
 import {getStyleInjectionMode, injectStyleAway, removeStyleContainer} from './injection';
-import {overrideInlineStyle, getInlineOverrideStyle, watchForInlineStyles, stopWatchingForInlineStyles, INLINE_STYLE_SELECTOR} from './inline-style';
+import {overrideInlineStyle, premeasureSVGFills, getInlineOverrideStyle, watchForInlineStyles, stopWatchingForInlineStyles, INLINE_STYLE_SELECTOR} from './inline-style';
 import {changeMetaThemeColorWhenAvailable, restoreMetaThemeColor} from './meta-theme-color';
 import {modifyBackgroundColor, modifyBorderColor, modifyForegroundColor} from './modify-colors';
 import {getModifiedUserAgentStyle, getModifiedFallbackStyle, cleanModificationCache, getSelectionColor, setFilterSelectorHandler} from './modify-css';
@@ -432,11 +433,16 @@ function createDynamicStyleOverrides() {
             variablesStore.addRulesForMatching(detail!.rules);
         });
 
-    variablesStore.matchVariablesAndDependents();
-    variablesStore.setOnRootVariableChange(() => updateRootVars());
-    updateRootVars();
+    beginStyleCSSTextCache();
+    try {
+        variablesStore.matchVariablesAndDependents();
+        variablesStore.setOnRootVariableChange(() => updateRootVars());
+        updateRootVars();
 
-    styleManagers.forEach((manager) => manager.render(theme!, ignoredImageAnalysisSelectors!));
+        styleManagers.forEach((manager) => manager.render(theme!, ignoredImageAnalysisSelectors!));
+    } finally {
+        endStyleCSSTextCache();
+    }
     if (loadingStyles.size === 0) {
         cleanFallbackStyle();
     }
@@ -525,6 +531,9 @@ function runDynamicStyle() {
 }
 
 function createThemeAndWatchForUpdates() {
+    // Measure SVG sizes before injecting any stylesheets, while layout is still clean.
+    // Dark Reader only changes colors (never geometry), so these bounds stay valid.
+    premeasureSVGFills(document);
     createStaticStyleOverrides();
 
     if (!documentIsVisible() && !theme!.immediateModify) {

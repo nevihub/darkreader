@@ -72,6 +72,8 @@ export function getModifiableCSSDeclaration(
     variablesStore: VariablesStore,
     ignoreImageSelectors: string[],
     isCancelled: () => boolean,
+    hasImportant = true,
+    hasMask = true,
 ): ModifiableCSSDeclaration | null {
     let modifier: ModifiableCSSDeclaration['value'] | null = null;
     if (property.startsWith('--')) {
@@ -102,7 +104,7 @@ export function getModifiableCSSDeclaration(
                 modifier = value;
             }
         } else {
-            modifier = getColorModifier(property, value, rule);
+            modifier = getColorModifier(property, value, rule, hasMask);
         }
     } else if (property === 'background-image' || property === 'list-style-image') {
         const selectorText = rule.selectorText;
@@ -121,7 +123,7 @@ export function getModifiableCSSDeclaration(
         return null;
     }
 
-    return {property, value: modifier, important: getPriority(rule.style, property), sourceValue: value};
+    return {property, value: modifier, important: hasImportant ? getPriority(rule.style, property) : false, sourceValue: value};
 }
 
 function joinSelectors(...selectors: string[]) {
@@ -307,7 +309,7 @@ const unparsableColors = new Set([
     'auto',
 ]);
 
-function getColorModifier(prop: string, value: string, rule: CSSStyleRule): string | CSSValueModifier | null {
+function getColorModifier(prop: string, value: string, rule: CSSStyleRule, hasMask = true): string | CSSValueModifier | null {
     if (
         unparsableColors.has(value.toLowerCase()) &&
         !(prop === 'color' && value === 'initial')
@@ -326,13 +328,15 @@ function getColorModifier(prop: string, value: string, rule: CSSStyleRule): stri
     }
 
     if (prop.includes('background')) {
-        const maskImageValue = rule.style.maskImage ?? rule.style.mask;
-        if (
-            maskImageValue &&
-            !maskImageValue.startsWith('none') &&
-            !maskImageValue.startsWith('linear-gradient')
-        ) {
-            return (theme) => modifyForegroundColor(rgb, theme);
+        if (hasMask) {
+            const maskImageValue = rule.style.maskImage ?? rule.style.mask;
+            if (
+                maskImageValue &&
+                !maskImageValue.startsWith('none') &&
+                !maskImageValue.startsWith('linear-gradient')
+            ) {
+                return (theme) => modifyForegroundColor(rgb, theme);
+            }
         }
         return (theme) => modifyBackgroundColor(rgb, theme);
     }

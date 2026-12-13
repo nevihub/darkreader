@@ -3,7 +3,7 @@ import type {RGBA} from '../../utils/color';
 import {getRGBValues, parseColorWithCache} from '../../utils/color';
 import {getParenthesesRange} from '../../utils/text';
 
-import {iterateCSSRules, iterateCSSDeclarations} from './css-rules';
+import {iterateCSSRules, iterateCSSDeclarations, setCachedStyleCSSText} from './css-rules';
 import {modifyBackgroundColor, modifyBorderColor, modifyForegroundColor} from './modify-colors';
 import {getBgImageModifier, getShadowModifierWithInfo, isFilterCompatibleProp, pushFilterSelector} from './modify-css';
 import type {CSSValueModifier, FilterType} from './modify-css';
@@ -424,11 +424,27 @@ export class VariablesStore {
         allRefs.forEach((v) => this.subscribeForVarTypeChange(v, callback));
     }
 
+    hasFilterVars(): boolean {
+        return this.varFilterTypes.size > 0;
+    }
+
     private collectVariablesAndVarDep() {
+        const seenStyleTexts = new Set<string>();
         this.rulesQueue.forEach((rules) => {
             iterateCSSRules(rules, (rule) => {
                 if (rule.style) {
-                    this.collectVarsFromCSSDeclarations(rule.style);
+                    const cssText = rule.style.cssText;
+                    setCachedStyleCSSText(rule, cssText);
+                    if (!cssText || !mayContainVariables(cssText)) {
+                        return;
+                    }
+                    if (!cssText.includes(': ;')) {
+                        if (seenStyleTexts.has(cssText)) {
+                            return;
+                        }
+                        seenStyleTexts.add(cssText);
+                    }
+                    this.collectVarsFromCSSDeclarations(rule.style, cssText);
                 }
             });
         });
@@ -443,7 +459,7 @@ export class VariablesStore {
         this.varDependantQueue.splice(0);
     }
 
-    private collectVarsFromCSSDeclarations(style: CSSStyleDeclaration) {
+    private collectVarsFromCSSDeclarations(style: CSSStyleDeclaration, preloadedCSSText?: string) {
         iterateCSSDeclarations(style, (property, value) => {
             if (isVariable(property)) {
                 this.inspectVariable(property, value);
@@ -451,7 +467,7 @@ export class VariablesStore {
             if (isVarDependant(value)) {
                 this.inspectVarDependant(property, value);
             }
-        }, mayContainVariables);
+        }, mayContainVariables, preloadedCSSText);
     }
 
     private shouldProcessRootVariables() {

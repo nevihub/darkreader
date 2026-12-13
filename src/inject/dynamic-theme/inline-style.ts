@@ -1,6 +1,6 @@
 import {setInlineStyleValue} from '@plus/dynamic/inject';
 import type {Theme} from '../../definitions';
-import {forEach, push} from '../../utils/array';
+import {push} from '../../utils/array';
 import {isShadowDomSupported} from '../../utils/platform';
 import {throttle} from '../../utils/throttle';
 import {getDuration} from '../../utils/time';
@@ -126,6 +126,11 @@ const shorthandOverrides: Overrides = {
 };
 
 const overridesList = Object.values(overrides);
+const overrideBits: Record<string, number> = {};
+overridesList.forEach(({cssProp}, index) => {
+    overrideBits[cssProp] = 1 << index;
+});
+const FILL_BIT = overrideBits['fill'];
 const normalizedPropList: Record<string, string> = {};
 overridesList.forEach(({cssProp, customProp}) => normalizedPropList[customProp] = cssProp);
 
@@ -209,10 +214,16 @@ function deepWatchForInlineStyles(
 
     const treeObserver = createOptimizedTreeObserver(root, {
         onMinorMutations: (_root, {additions}) => {
+            if (isReadyStateComplete()) {
+                additions.forEach((added) => premeasureSVGFills(added));
+            }
             additions.forEach((added) => discoverNodes(added));
             variablesStore.matchVariablesAndDependents();
         },
         onHugeMutations: () => {
+            if (isReadyStateComplete()) {
+                premeasureSVGFills(root);
+            }
             discoverNodes(root);
             variablesStore.matchVariablesAndDependents();
         },
@@ -283,14 +294,18 @@ export function stopWatchingForInlineStyles(): void {
     treeObservers.clear();
     attrObservers.clear();
     inlineStringValueCache.clear();
+    inlineStyleParsedCache.clear();
     pendingSVGFillMeasurements = [];
     inlineStyleCache = new WeakMap();
+    appliedDataAttrsMask = new WeakMap();
+    svgElementIsBgCache = new WeakMap();
     svgInversionCache = new WeakSet();
     svgAnalysisConditionCache = new WeakMap();
     resetInlineStyleLoopDetection();
 }
 
 let inlineStyleCache = new WeakMap<HTMLElement, string>();
+let appliedDataAttrsMask = new WeakMap<Element, number>();
 let svgInversionCache = new WeakSet<SVGSVGElement>();
 let svgAnalysisConditionCache = new WeakMap<SVGSVGElement, boolean>();
 const themeProps: Array<keyof Theme> = ['brightness', 'contrast', 'grayscale', 'sepia', 'mode'];
@@ -326,9 +341,14 @@ function getThemeKey(theme: Theme): string {
 }
 
 function getInlineStyleCacheKey(el: HTMLElement, theme: Theme): string {
-    const attrKey = INLINE_STYLE_ATTRS
-        .filter((attr) => el.hasAttribute(attr))
-        .map((attr) => `${attr}="${el.getAttribute(attr)}"`);
+    let attrKey = '';
+    for (let i = 0, len = INLINE_STYLE_ATTRS.length; i < len; i++) {
+        const attr = INLINE_STYLE_ATTRS[i];
+        const val = el.getAttribute(attr);
+        if (val !== null) {
+            attrKey += `${attr}="${val}",`;
+        }
+    }
     return `${attrKey} ${getThemeKey(theme)}`;
 }
 
@@ -345,6 +365,61 @@ function shouldIgnoreInlineStyle(element: HTMLElement, selectors: string[]): boo
 const SMALL_SVG_THRESHOLD = 32;
 const svgNodesRoots = new WeakMap<Node, SVGSVGElement | null>();
 const svgRootSizeTestResults = new WeakMap<SVGSVGElement, boolean>();
+let svgElementIsBgCache = new WeakMap<SVGElement, boolean>();
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Pre-measures SVG roots and (for large SVGs) their [fill] descendants in a single
+// read-only pass before Dark Reader mutates any styles, avoiding forced synchronous layouts.
+export function premeasureSVGFills(root: Document | Element | ShadowRoot): void {
+    if (!isReadyStateComplete()) {
+        return;
+    }
+    let svgs: HTMLCollectionOf<Element> | NodeListOf<Element>;
+    if (root instanceof Document || root instanceof Element) {
+        svgs = root.getElementsByTagNameNS(SVG_NS, 'svg');
+    } else {
+        svgs = root.querySelectorAll('svg');
+    }
+    const len = svgs.length;
+    if (len === 0) {
+        if (root instanceof SVGSVGElement && !svgRootSizeTestResults.has(root)) {
+            const bounds = root.getBoundingClientRect();
+            const isSmall = bounds.width * bounds.height <= SMALL_SVG_THRESHOLD ** 2;
+            svgRootSizeTestResults.set(root, isSmall);
+            if (!isSmall) {
+                const filled = root.querySelectorAll('[fill]');
+                for (let j = 0, flen = filled.length; j < flen; j++) {
+                    const el = filled[j] as SVGElement;
+                    if (!(el instanceof SVGTextElement) && !svgElementIsBgCache.has(el)) {
+                        const {width, height} = el.getBoundingClientRect();
+                        svgElementIsBgCache.set(el, width > SMALL_SVG_THRESHOLD || height > SMALL_SVG_THRESHOLD);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for (let i = 0; i < len; i++) {
+        const svg = svgs[i] as SVGSVGElement;
+        let isSmall = svgRootSizeTestResults.get(svg);
+        if (isSmall === undefined) {
+            const bounds = svg.getBoundingClientRect();
+            isSmall = bounds.width * bounds.height <= SMALL_SVG_THRESHOLD ** 2;
+            svgRootSizeTestResults.set(svg, isSmall);
+        }
+        if (!isSmall) {
+            const filled = svg.querySelectorAll('[fill]');
+            for (let j = 0, flen = filled.length; j < flen; j++) {
+                const el = filled[j] as SVGElement;
+                if (!(el instanceof SVGTextElement) && !svgElementIsBgCache.has(el)) {
+                    const {width, height} = el.getBoundingClientRect();
+                    svgElementIsBgCache.set(el, width > SMALL_SVG_THRESHOLD || height > SMALL_SVG_THRESHOLD);
+                }
+            }
+        }
+    }
+}
 
 function getSVGElementRoot(svgElement: SVGElement): SVGSVGElement | null {
     if (!svgElement) {
@@ -411,6 +486,13 @@ function queueSVGFillMeasurement(element: SVGElement, apply: (isBg: boolean) => 
 }
 
 const inlineStringValueCache = new Map<string, Map<string, string>>();
+interface CachedInlineStyleResult {
+    dataAttrs: string[];
+    mask: number;
+    styleSuffix: string;
+}
+const MAX_INLINE_STYLE_PARSED_CACHE = 4096;
+const inlineStyleParsedCache = new Map<string, CachedInlineStyleResult>();
 
 const MAX_LOOP_TEARDOWNS = 10;
 const inlineStyleParents = new Map<HTMLElement, Node>();
@@ -464,12 +546,65 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
         return;
     }
 
-    const cacheKey = getInlineStyleCacheKey(element, theme);
-    if (cacheKey === inlineStyleCache.get(element)) {
+    const isSVGElement = element instanceof SVGElement;
+    const isRootOrBody = element === document.documentElement || element === document.body;
+
+    // Read relevant attributes once instead of re-reading for cache key, processing, and cache update
+    const styleAttr = element.getAttribute('style');
+    const fillAttr = isSVGElement ? element.getAttribute('fill') : null;
+    const stopColorAttr = isSVGElement ? element.getAttribute('stop-color') : null;
+    const strokeAttr = element.getAttribute('stroke');
+    const bgcolorAttr = element.getAttribute('bgcolor');
+    const colorAttr = element.getAttribute('color');
+    const bgAttr = isRootOrBody ? element.getAttribute('background') : null;
+
+    const currentThemeKey = getThemeKey(theme);
+    const buildCacheKey = (currentStyleAttr: string | null) => {
+        let key = '';
+        if (currentStyleAttr !== null) {
+            key += `style="${currentStyleAttr}",`;
+        }
+        if (fillAttr !== null) {
+            key += `fill="${fillAttr}",`;
+        }
+        if (stopColorAttr !== null) {
+            key += `stop-color="${stopColorAttr}",`;
+        }
+        if (strokeAttr !== null) {
+            key += `stroke="${strokeAttr}",`;
+        }
+        if (bgcolorAttr !== null) {
+            key += `bgcolor="${bgcolorAttr}",`;
+        }
+        if (colorAttr !== null) {
+            key += `color="${colorAttr}",`;
+        }
+        if (bgAttr !== null) {
+            key += `background="${bgAttr}",`;
+        }
+        return `${key} ${currentThemeKey}`;
+    };
+
+    const prevCacheKey = inlineStyleCache.get(element);
+    if (prevCacheKey !== undefined && buildCacheKey(styleAttr) === prevCacheKey) {
         return;
     }
 
-    const unsetProps = new Set(Object.keys(overrides));
+    const prevMask = appliedDataAttrsMask.get(element) ?? 0;
+    let nextMask = 0;
+    let didMutateStyle = false;
+    let knownFinalStyleAttr: string | null = styleAttr;
+    let recordedOverrides: Array<{customProp: string; dataAttr: string; bit: number; value: string}> | null = null;
+
+    function applyStaticOverride(customProp: string, dataAttr: string, bit: number, value: string) {
+        element.style.setProperty(customProp, value);
+        if ((prevMask & bit) === 0 || !element.hasAttribute(dataAttr)) {
+            element.setAttribute(dataAttr, '');
+        }
+        didMutateStyle = true;
+        knownFinalStyleAttr = null;
+        nextMask |= bit;
+    }
 
     function overrideValue(sourceAttr: string, sourceCSSProp: string, targetCSSProp: string, modifierCSSProp: string, srcVal: string, cssVal: string) {
         if (sourceAttr !== 'style' && cssVal.includes('var(')) {
@@ -490,6 +625,8 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
             variablesStore,
             ignoreImageSelectors,
             isAsyncCancelled,
+            false,
+            false,
         );
         if (!mod) {
             return;
@@ -502,12 +639,11 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
             }
 
             const {customProp, dataAttr} = overrides[targetCSSProp] ?? shorthandOverrides[targetCSSProp];
-            element.style.setProperty(customProp, value);
-            if (!element.hasAttribute(dataAttr)) {
-                element.setAttribute(dataAttr, '');
+            const bit = overrideBits[targetCSSProp] ?? 0;
+            applyStaticOverride(customProp, dataAttr, bit, value);
+            if (recordedOverrides) {
+                recordedOverrides.push({customProp, dataAttr, bit, value});
             }
-            trackInlineStyleTeardown(element);
-            unsetProps.delete(targetCSSProp);
         }
 
         function setVarDeclaration(mod: ReturnType<CSSVariableModifier>) {
@@ -565,14 +701,16 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
 
     if (ignoreInlineSelectors.length > 0) {
         if (shouldIgnoreInlineStyle(element, ignoreInlineSelectors)) {
-            unsetProps.forEach((cssProp) => {
-                element.removeAttribute(overrides[cssProp].dataAttr);
-            });
+            for (let i = 0, len = overridesList.length; i < len; i++) {
+                if (prevMask === 0 || (prevMask & (1 << i))) {
+                    element.removeAttribute(overridesList[i].dataAttr);
+                }
+            }
+            appliedDataAttrsMask.set(element, 0);
             return;
         }
     }
 
-    const isSVGElement = element instanceof SVGElement;
     const svg = isSVGElement ? element.ownerSVGElement ?? (element instanceof SVGSVGElement ? element : null) : null;
     if (isSVGElement && theme.mode === 1 && svg) {
         if (svgInversionCache.has(svg)) {
@@ -603,21 +741,16 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
         }
     }
 
-    if (element.hasAttribute('bgcolor')) {
-        const attrValue = element.getAttribute('bgcolor')!;
-        let value = attrValue;
+    if (bgcolorAttr !== null) {
+        let value = bgcolorAttr;
         if (value.match(/^[0-9a-f]{3}$/i) || value.match(/^[0-9a-f]{6}$/i)) {
             value = `#${value}`;
         }
-        overrideValue('bgcolor', '', 'background-color', 'background-color', attrValue, value);
+        overrideValue('bgcolor', '', 'background-color', 'background-color', bgcolorAttr, value);
     }
 
-    if (
-        (element === document.documentElement || element === document.body) &&
-        element.hasAttribute('background') &&
-        element.getAttribute('background') !== ''
-    ) {
-        const url = getAbsoluteURL(location.href, element.getAttribute('background') ?? '');
+    if (isRootOrBody && bgAttr) {
+        const url = getAbsoluteURL(location.href, bgAttr);
         const value = `url("${url}")`;
         overrideValue('background', '', 'background-image', 'background-image', url, value);
     }
@@ -625,95 +758,160 @@ export function overrideInlineStyle(element: HTMLElement, theme: Theme, ignoreIn
     // We can catch some link elements here, that are from `<link rel="mask-icon" color="#000000">`.
     // It's valid HTML code according to the specs, https://html.spec.whatwg.org/#attr-link-color
     // We don't want to touch such links, as it cause weird browser behavior (silent DOMException).
-    if (element.hasAttribute('color') && (element as HTMLLinkElement).rel !== 'mask-icon') {
-        const attrValue = element.getAttribute('color')!;
-        let value = attrValue;
+    if (colorAttr !== null && (element as HTMLLinkElement).rel !== 'mask-icon') {
+        let value = colorAttr;
         if (value.match(/^[0-9a-f]{3}$/i) || value.match(/^[0-9a-f]{6}$/i)) {
             value = `#${value}`;
         } else if (value.match(/^#?[0-9a-f]{4}$/i)) {
             const hex = value.startsWith('#') ? value.substring(1) : value;
             value = `#${hex}00`;
         }
-        overrideValue('color', '', 'color', 'color', attrValue, value);
+        overrideValue('color', '', 'color', 'color', colorAttr, value);
     }
 
     if (isSVGElement) {
-        if (element.hasAttribute('fill')) {
-            const value = element.getAttribute('fill')!;
-            if (value !== 'none' && value !== 'currentColor') {
+        if (fillAttr !== null) {
+            if (fillAttr !== 'none' && fillAttr !== 'currentColor') {
                 if (!(element instanceof SVGTextElement)) {
-                    // getBoundingClientRect forces a layout change. And when it happens and
-                    // the DOM is not in the `complete` readystate, it will cause the layout to be drawn
-                    // and it will cause a layout of unstyled content which results in white flashes.
-                    // Therefore, check if the DOM is at the `complete` readystate.
-                    // Measurements are batched, so that all reads happen before all writes;
-                    // otherwise every SVG element would force a separate style recalculation.
-                    const handleSVGElement = () => {
-                        queueSVGFillMeasurement(element, (isBg) => {
-                            overrideValue('fill', '', 'fill', isBg ? 'background-color' : 'color', value, value);
-                        });
-                    };
-
-                    // The fill override is applied later, so don't reset it meanwhile
-                    unsetProps.delete('fill');
-                    if (isReadyStateComplete()) {
-                        handleSVGElement();
+                    const cachedRootSmall = svg ? svgRootSizeTestResults.get(svg) : undefined;
+                    if (cachedRootSmall === true) {
+                        overrideValue('fill', '', 'fill', 'color', fillAttr, fillAttr);
+                    } else if (cachedRootSmall === false && svgElementIsBgCache.has(element)) {
+                        const isBg = svgElementIsBgCache.get(element)!;
+                        overrideValue('fill', '', 'fill', isBg ? 'background-color' : 'color', fillAttr, fillAttr);
                     } else {
-                        addReadyStateCompleteListener(handleSVGElement);
+                        // getBoundingClientRect forces a layout change. And when it happens and
+                        // the DOM is not in the `complete` readystate, it will cause the layout to be drawn
+                        // and it will cause a layout of unstyled content which results in white flashes.
+                        // Therefore, check if the DOM is at the `complete` readystate.
+                        // Measurements are batched, so that all reads happen before all writes;
+                        // otherwise every SVG element would force a separate style recalculation.
+                        const handleSVGElement = () => {
+                            queueSVGFillMeasurement(element, (isBg) => {
+                                overrideValue('fill', '', 'fill', isBg ? 'background-color' : 'color', fillAttr, fillAttr);
+                                trackInlineStyleTeardown(element);
+                                appliedDataAttrsMask.set(element, (appliedDataAttrsMask.get(element) ?? 0) | FILL_BIT);
+                            });
+                        };
+
+                        // The fill override is applied later, so don't reset it meanwhile
+                        nextMask |= (prevMask & FILL_BIT);
+                        if (isReadyStateComplete()) {
+                            handleSVGElement();
+                        } else {
+                            addReadyStateCompleteListener(handleSVGElement);
+                        }
                     }
                 } else {
-                    overrideValue('fill', '', 'fill', 'color', value, value);
+                    overrideValue('fill', '', 'fill', 'color', fillAttr, fillAttr);
                 }
             }
         }
-        if (element.hasAttribute('stop-color')) {
-            const value = element.getAttribute('stop-color')!;
-            overrideValue('stop-color', '', 'stop-color', 'background-color', value, value);
+        if (stopColorAttr !== null) {
+            overrideValue('stop-color', '', 'stop-color', 'background-color', stopColorAttr, stopColorAttr);
         }
     }
 
-    if (element.hasAttribute('stroke')) {
-        const value = element.getAttribute('stroke')!;
+    if (strokeAttr !== null) {
         const cssProp = element instanceof SVGLineElement || element instanceof SVGTextElement ? 'border-color' : 'color';
-        overrideValue('stroke', '', 'stroke', cssProp, value, value);
+        overrideValue('stroke', '', 'stroke', cssProp, strokeAttr, strokeAttr);
     }
 
-    element.style && iterateCSSDeclarations(element.style, (property, value) => {
-        // Temporarily ignore background images due to the possible performance
-        // issues and complexity of handling async requests.
-        if (property === 'background-image' && value.includes('url')) {
-            if (element === document.documentElement || element === document.body) {
-                overrideValue('style', property, property, property, value, value);
+    if (styleAttr && element.style) {
+        const isCacheableStyle = (
+            !__PLUS__ &&
+            !isSVGElement &&
+            !didMutateStyle &&
+            !styleAttr.includes('--') &&
+            !styleAttr.includes('var(') &&
+            !styleAttr.includes('url(') &&
+            !styleAttr.includes('mask')
+        );
+        const styleCacheKey = isCacheableStyle ? `${styleAttr}\0${currentThemeKey}` : null;
+        const cachedStyleResult = styleCacheKey ? inlineStyleParsedCache.get(styleCacheKey) : undefined;
+        if (cachedStyleResult) {
+            if (cachedStyleResult.styleSuffix) {
+                const trimmed = styleAttr.trimEnd();
+                const sep = trimmed.endsWith(';') ? ' ' : '; ';
+                const updatedStyle = `${trimmed}${sep}${cachedStyleResult.styleSuffix}`;
+                element.setAttribute('style', updatedStyle);
+                knownFinalStyleAttr = updatedStyle;
+                didMutateStyle = true;
+                const attrs = cachedStyleResult.dataAttrs;
+                for (let i = 0, len = attrs.length; i < len; i++) {
+                    element.setAttribute(attrs[i], '');
+                }
+                nextMask |= cachedStyleResult.mask;
             }
-            return;
-        }
-        if (overrides.hasOwnProperty(property) || (property.startsWith('--') && !normalizedPropList[property])) {
-            overrideValue('style', property, property, property, value, value);
-        } else if (shorthandOverrides[property] && value.includes('var(')) {
-            overrideValue('style', property, property, property, value, value);
         } else {
-            const overriddenProp = normalizedPropList[property];
-            if (overriddenProp &&
-                (!element.style.getPropertyValue(overriddenProp) && !element.hasAttribute(overriddenProp))) {
-                if (overriddenProp === 'background-color' && element.hasAttribute('bgcolor')) {
+            if (styleCacheKey && inlineStyleParsedCache.size < MAX_INLINE_STYLE_PARSED_CACHE) {
+                recordedOverrides = [];
+            }
+            iterateCSSDeclarations(element.style, (property, value) => {
+                // Temporarily ignore background images due to the possible performance
+                // issues and complexity of handling async requests.
+                if (property === 'background-image' && value.includes('url')) {
+                    if (isRootOrBody) {
+                        overrideValue('style', property, property, property, value, value);
+                    }
                     return;
                 }
-                element.style.setProperty(property, '');
+                if (overrides.hasOwnProperty(property) || (property.startsWith('--') && !normalizedPropList[property])) {
+                    overrideValue('style', property, property, property, value, value);
+                } else if (shorthandOverrides[property] && value.includes('var(')) {
+                    overrideValue('style', property, property, property, value, value);
+                } else {
+                    const overriddenProp = normalizedPropList[property];
+                    if (overriddenProp &&
+                        (!element.style.getPropertyValue(overriddenProp) && !element.hasAttribute(overriddenProp))) {
+                        if (overriddenProp === 'background-color' && bgcolorAttr !== null) {
+                            return;
+                        }
+                        element.style.setProperty(property, '');
+                        knownFinalStyleAttr = null;
+                    }
+                }
+            });
+            if (recordedOverrides && styleCacheKey) {
+                const dataAttrs: string[] = [];
+                let mask = 0;
+                let suffix = '';
+                for (let i = 0, len = recordedOverrides.length; i < len; i++) {
+                    const {customProp, dataAttr, bit, value} = recordedOverrides[i];
+                    if ((mask & bit) === 0) {
+                        dataAttrs.push(dataAttr);
+                        mask |= bit;
+                    }
+                    suffix += `${customProp}: ${value}; `;
+                }
+                inlineStyleParsedCache.set(styleCacheKey, {dataAttrs, mask, styleSuffix: suffix.trimEnd()});
+                recordedOverrides = null;
             }
         }
-    });
 
-    if (element.style && element instanceof SVGTextElement && element.style.fill) {
-        const value = element.style.getPropertyValue('fill');
-        overrideValue('style', 'fill', 'fill', 'color', value, value);
+        if (isSVGElement && element instanceof SVGTextElement && element.style.fill) {
+            const value = element.style.getPropertyValue('fill');
+            overrideValue('style', 'fill', 'fill', 'color', value, value);
+        }
+
+        if (hasSiteCustomProperties(styleAttr)) {
+            variablesStore.addInlineStyleForMatching(element.style);
+        }
     }
 
-    if (hasSiteCustomProperties(element.getAttribute('style'))) {
-        variablesStore.addInlineStyleForMatching(element.style);
+    if (didMutateStyle) {
+        trackInlineStyleTeardown(element);
     }
 
-    forEach(unsetProps, (cssProp) => {
-        element.removeAttribute(overrides[cssProp].dataAttr);
-    });
-    inlineStyleCache.set(element, getInlineStyleCacheKey(element, theme));
+    const attrsToRemove = prevMask & ~nextMask;
+    if (attrsToRemove !== 0) {
+        for (let i = 0, len = overridesList.length; i < len; i++) {
+            if (attrsToRemove & (1 << i)) {
+                element.removeAttribute(overridesList[i].dataAttr);
+            }
+        }
+    }
+    appliedDataAttrsMask.set(element, nextMask);
+    const finalStyleAttr = knownFinalStyleAttr !== null ? knownFinalStyleAttr : element.getAttribute('style');
+    inlineStyleCache.set(element, buildCacheKey(finalStyleAttr));
 }

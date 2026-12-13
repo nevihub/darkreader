@@ -2,7 +2,7 @@ import type {Theme} from '../../definitions';
 import {isChromium} from '../../utils/platform';
 import {createAsyncTasksQueue} from '../../utils/throttle';
 
-import {iterateCSSRules, iterateCSSDeclarations, isMediaRule, isLayerRule, isContainerRule, isStyleRule} from './css-rules';
+import {iterateCSSRules, iterateCSSDeclarations, isMediaRule, isLayerRule, isContainerRule, isStyleRule, getCachedStyleCSSText} from './css-rules';
 import {themeCacheKeys} from './modify-colors';
 import type {ModifiableCSSDeclaration, ModifiableCSSRule} from './modify-css';
 import {getModifiableCSSDeclaration} from './modify-css';
@@ -25,6 +25,7 @@ interface ModifySheetOptions {
     ignoreImageAnalysis: string[];
     force: boolean;
     prepareSheet: () => CSSBuilder;
+    setSheetText?: (cssText: string) => CSSBuilder | null;
     isAsyncCancelled: () => boolean;
 }
 
@@ -63,23 +64,28 @@ export function createStyleSheetModifier(): StyleSheetModifier {
         return key;
     }
 
-    function getStyleRuleKey(rule: CSSStyleRule) {
-        let key = getCSSTextKey(rule.cssText);
-        if (isMediaRule(rule.parentRule)) {
-            key = `${getCSSTextKey(rule.parentRule.media.mediaText)}{${key}}`;
-        }
-        if (isLayerRule(rule.parentRule)) {
-            key = `${getCSSTextKey(rule.parentRule.name)}{${key}}`;
-        }
-        if (isContainerRule(rule.parentRule)) {
-            const {containerName, containerQuery} = rule.parentRule;
-            key = `${getCSSTextKey(`${containerName} ${containerQuery}`)}{${key}}`;
+    function getStyleRuleKey(rule: CSSStyleRule, ruleCSSText: string) {
+        let key = getCSSTextKey(ruleCSSText);
+        const parentRule = rule.parentRule;
+        if (parentRule) {
+            if (isMediaRule(parentRule)) {
+                key = `${getCSSTextKey(parentRule.media.mediaText)}{${key}}`;
+            } else if (isLayerRule(parentRule)) {
+                key = `${getCSSTextKey(parentRule.name)}{${key}}`;
+            } else if (isContainerRule(parentRule)) {
+                const {containerName, containerQuery} = parentRule;
+                key = `${getCSSTextKey(`${containerName} ${containerQuery}`)}{${key}}`;
+            }
         }
         return key;
     }
 
     const rulesTextCache = new Set<string>();
     const rulesModCache = new Map<string, ModifiableCSSRule>();
+    // Cache parsed ModifiableCSSDeclaration[] by declaration body (styleCSSText)
+    // for rules without selector-dependent features (url/image filters, custom prop defs, : ;).
+    const styleBodyDecsCache = new Map<string, ModifiableCSSDeclaration[]>();
+    const customPropDefRegex = /(?:^|;)\s*--/;
     const varTypeChangeCleaners = new Set<() => void>();
     let prevFilterKey: string | null = null;
     let hasNonLoadedLink = false;
@@ -90,7 +96,7 @@ export function createStyleSheetModifier(): StyleSheetModifier {
 
     function modifySheet(options: ModifySheetOptions) {
         const rules = options.sourceCSSRules;
-        const {theme, ignoreImageAnalysis, force, prepareSheet, isAsyncCancelled} = options;
+        const {theme, ignoreImageAnalysis, force, prepareSheet, setSheetText, isAsyncCancelled} = options;
 
         let rulesChanged = (rulesModCache.size === 0);
         const notFoundCacheKeys = new Set(rulesModCache.keys());
@@ -102,8 +108,27 @@ export function createStyleSheetModifier(): StyleSheetModifier {
         }
 
         const modRules: ModifiableCSSRule[] = [];
+        const hasFilterVars = variablesStore.hasFilterVars();
         iterateCSSRules(rules, (rule) => {
-            const key = getStyleRuleKey(rule);
+            const cachedStyleText = getCachedStyleCSSText(rule);
+            let styleCSSText: string | undefined;
+            let key: string;
+            if (cachedStyleText !== undefined && !rule.cssRules?.length) {
+                styleCSSText = cachedStyleText;
+                key = getStyleRuleKey(rule, `${rule.selectorText}{${cachedStyleText}}`);
+            } else {
+                const ruleCSSText = rule.cssText;
+                key = getStyleRuleKey(rule, ruleCSSText);
+                if (!rule.cssRules?.length) {
+                    const openBrace = ruleCSSText.indexOf('{');
+                    if (openBrace !== -1 && ruleCSSText.indexOf('{', openBrace + 1) === -1) {
+                        const closeBrace = ruleCSSText.lastIndexOf('}');
+                        if (closeBrace > openBrace) {
+                            styleCSSText = ruleCSSText.slice(openBrace + 1, closeBrace).trim();
+                        }
+                    }
+                }
+            }
             let textDiffersFromPrev = false;
 
             notFoundCacheKeys.delete(key);
@@ -122,17 +147,37 @@ export function createStyleSheetModifier(): StyleSheetModifier {
             // A very specific case to skip. This causes a lot of calls to `getModifiableCSSDeclaration`
             // and currently contributes nothing in real-world case.
             // TODO: Allow `setRule` to throw a exception when we're modifying SVGs namespace styles.
-            if (rule.style.all === 'revert') {
+            if ((styleCSSText === undefined || styleCSSText.includes('revert')) && rule.style.all === 'revert') {
                 return;
             }
 
-            const modDecs: ModifiableCSSDeclaration[] = [];
-            rule.style && iterateCSSDeclarations(rule.style, (property, value) => {
-                const mod = getModifiableCSSDeclaration(property, value, rule, variablesStore, ignoreImageAnalysis, isAsyncCancelled);
-                if (mod) {
-                    modDecs.push(mod);
+            const canCacheByStyleBody = (
+                styleCSSText !== undefined &&
+                !hasFilterVars &&
+                !customPropDefRegex.test(styleCSSText) &&
+                !styleCSSText.includes('url(') &&
+                !styleCSSText.includes(': ;') &&
+                !styleCSSText.includes('mask') &&
+                !styleCSSText.includes('revert')
+            );
+            let modDecs: ModifiableCSSDeclaration[];
+            const cachedBodyDecs = canCacheByStyleBody ? styleBodyDecsCache.get(styleCSSText!) : undefined;
+            if (cachedBodyDecs !== undefined) {
+                modDecs = cachedBodyDecs;
+            } else {
+                const hasImportant = styleCSSText === undefined ? true : styleCSSText.includes('!important');
+                const hasMask = styleCSSText === undefined ? true : styleCSSText.includes('mask');
+                modDecs = [];
+                rule.style && iterateCSSDeclarations(rule.style, (property, value) => {
+                    const mod = getModifiableCSSDeclaration(property, value, rule, variablesStore, ignoreImageAnalysis, isAsyncCancelled, hasImportant, hasMask);
+                    if (mod) {
+                        modDecs.push(mod);
+                    }
+                }, undefined, styleCSSText);
+                if (canCacheByStyleBody && styleBodyDecsCache.size < 4096) {
+                    styleBodyDecsCache.set(styleCSSText!, modDecs);
                 }
-            });
+            }
 
             let modRule: ModifiableCSSRule | null = null;
             if (modDecs.length > 0) {
@@ -167,6 +212,7 @@ export function createStyleSheetModifier(): StyleSheetModifier {
             isGroup: false;
             selector: string;
             declarations: ReadyDeclaration[];
+            prebuiltBody?: string;
         }
 
         interface ReadyDeclaration {
@@ -178,7 +224,7 @@ export function createStyleSheetModifier(): StyleSheetModifier {
             varKey?: number;
         }
 
-        function setRule(target: CSSBuilder, index: number, rule: ReadyStyleRule) {
+        function formatRuleText(rule: ReadyStyleRule): string {
             const {selector, declarations} = rule;
 
             let selectorText = selector;
@@ -200,6 +246,10 @@ export function createStyleSheetModifier(): StyleSheetModifier {
                 selectorText = selectorText.replaceAll('::picker', '::picker(select)');
             }
 
+            if (rule.prebuiltBody !== undefined) {
+                return `${selectorText} {${rule.prebuiltBody}}`;
+            }
+
             let ruleText = `${selectorText} {`;
             for (const dec of declarations) {
                 const {property, value, important} = dec;
@@ -208,8 +258,11 @@ export function createStyleSheetModifier(): StyleSheetModifier {
                 }
             }
             ruleText += ' }';
+            return ruleText;
+        }
 
-            target.insertRule(ruleText, index);
+        function setRule(target: CSSBuilder, index: number, rule: ReadyStyleRule) {
+            target.insertRule(formatRuleText(rule), index);
         }
 
         interface RuleInfo {
@@ -247,13 +300,30 @@ export function createStyleSheetModifier(): StyleSheetModifier {
         varTypeChangeCleaners.forEach((clear) => clear());
         varTypeChangeCleaners.clear();
 
-        modRules.filter((r) => r).forEach(({selector, declarations, parentRule}) => {
+        const evaluatedBodyCache = new Map<ModifiableCSSDeclaration[], string>();
+
+        for (let ri = 0, rlen = modRules.length; ri < rlen; ri++) {
+            const modRule = modRules[ri];
+            if (!modRule) {
+                continue;
+            }
+            const {selector, declarations, parentRule} = modRule;
             const group = getGroup(parentRule);
+
+            const cachedBody = evaluatedBodyCache.get(declarations);
+            if (cachedBody !== undefined) {
+                group.rules.push({selector, declarations: [], prebuiltBody: cachedBody, isGroup: false});
+                continue;
+            }
+
             const readyStyleRule: ReadyStyleRule = {selector, declarations: [], isGroup: false};
             const readyDeclarations = readyStyleRule.declarations;
             group.rules.push(readyStyleRule);
 
+            let hasDynamicDec = false;
+
             function handleAsyncDeclaration(property: string, modified: Promise<string | null>, important: boolean, sourceValue: string) {
+                hasDynamicDec = true;
                 const asyncKey = ++asyncDeclarationCounter;
                 const asyncDeclaration: ReadyDeclaration = {property, value: null, important, asyncKey, sourceValue};
                 readyDeclarations.push(asyncDeclaration);
@@ -273,6 +343,7 @@ export function createStyleSheetModifier(): StyleSheetModifier {
             }
 
             function handleVarDeclarations(property: string, modified: ReturnType<CSSVariableModifier>, important: boolean, sourceValue: string) {
+                hasDynamicDec = true;
                 const {declarations: varDecs, onTypeChange} = modified;
                 const varKey = ++varDeclarationCounter;
                 const currentRenderId = renderId;
@@ -308,7 +379,8 @@ export function createStyleSheetModifier(): StyleSheetModifier {
                 varTypeChangeCleaners.add(() => onTypeChange.removeListeners());
             }
 
-            declarations.forEach(({property, value, important, sourceValue}) => {
+            for (let di = 0, dlen = declarations.length; di < dlen; di++) {
+                const {property, value, important, sourceValue} = declarations[di];
                 if (typeof value === 'function') {
                     const modified = value(theme);
                     if (modified instanceof Promise) {
@@ -321,12 +393,106 @@ export function createStyleSheetModifier(): StyleSheetModifier {
                 } else {
                     readyDeclarations.push({property, value, important, sourceValue});
                 }
-            });
-        });
+            }
 
-        const sheet = prepareSheet();
+            if (!hasDynamicDec) {
+                let body = '';
+                for (let di = 0, dlen = readyDeclarations.length; di < dlen; di++) {
+                    const {property, value, important} = readyDeclarations[di];
+                    if (value) {
+                        body += ` ${property}: ${value}${important ? ' !important' : ''};`;
+                    }
+                }
+                body += ' ';
+                readyStyleRule.prebuiltBody = body;
+                evaluatedBodyCache.set(declarations, body);
+            }
+        }
+
+        function serializeGroup(group: ReadyGroup, parts: string[]): boolean {
+            for (let i = 0, len = group.rules.length; i < len; i++) {
+                const r = group.rules[i];
+                if (r.isGroup) {
+                    const {rule} = r;
+                    let header: string | null = null;
+                    if (isStyleRule(rule)) {
+                        header = rule.selectorText;
+                    } else if (isMediaRule(rule)) {
+                        header = `@media ${rule.media.mediaText}`;
+                    } else if (isLayerRule(rule)) {
+                        header = `@layer ${rule.name}`;
+                    } else if (isContainerRule(rule)) {
+                        const {containerName, containerQuery} = rule;
+                        const query = containerName ? `${containerName} ${containerQuery}` : containerQuery;
+                        header = `@container ${query}`;
+                    }
+                    if (header != null) {
+                        parts.push(`${header} {`);
+                        if (!serializeGroup(r, parts)) {
+                            return false;
+                        }
+                        parts.push('}');
+                    } else if (!serializeGroup(r, parts)) {
+                        return false;
+                    }
+                } else {
+                    parts.push(formatRuleText(r as ReadyStyleRule));
+                }
+            }
+            return true;
+        }
+
+        function bindDynamicDeclarations(group: ReadyGroup, target: CSSBuilder): boolean {
+            if (target.cssRules.length !== group.rules.length) {
+                return false;
+            }
+            for (let i = 0, len = group.rules.length; i < len; i++) {
+                const r = group.rules[i];
+                if (r.isGroup) {
+                    if (r.rule && (isStyleRule(r.rule) || isMediaRule(r.rule) || isLayerRule(r.rule) || isContainerRule(r.rule))) {
+                        const childTarget = target.cssRules[i] as CSSBuilder;
+                        if (!childTarget || !childTarget.cssRules || !bindDynamicDeclarations(r, childTarget)) {
+                            return false;
+                        }
+                    } else if (!bindDynamicDeclarations(r, target)) {
+                        return false;
+                    }
+                } else {
+                    const rule = r as ReadyStyleRule;
+                    for (let j = 0, dlen = rule.declarations.length; j < dlen; j++) {
+                        const {asyncKey, varKey} = rule.declarations[j];
+                        if (asyncKey != null) {
+                            asyncDeclarations.set(asyncKey, {rule, target, index: i});
+                        }
+                        if (varKey != null) {
+                            varDeclarations.set(varKey, {rule, target, index: i});
+                        }
+                    }
+                }
+            }
+            return true;
+        }
 
         function buildStyleSheet() {
+            if (setSheetText && rootReadyGroup.rules.length > 0) {
+                const parts: string[] = [];
+                if (serializeGroup(rootReadyGroup, parts)) {
+                    const bulkSheet = setSheetText(parts.join('\n'));
+                    if (bulkSheet) {
+                        if (asyncDeclarationCounter === 0 && varDeclarationCounter === 0) {
+                            return;
+                        }
+                        if (bindDynamicDeclarations(rootReadyGroup, bulkSheet)) {
+                            return;
+                        }
+                        asyncDeclarations.clear();
+                        varDeclarations.clear();
+                    }
+                }
+            }
+
+            const sheet = prepareSheet();
+
             function createTarget(group: ReadyGroup, parent: CSSBuilder): CSSBuilder {
                 const {rule} = group;
                 if (isStyleRule(rule)) {

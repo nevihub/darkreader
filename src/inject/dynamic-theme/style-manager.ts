@@ -438,11 +438,37 @@ export function manageStyle(element: StyleElement, {update, loadingStart, loadin
             return syncStyle!.sheet!;
         }
 
+        function setOverridesSheetText(cssText: string): CSSStyleSheet | null {
+            if (__PLUS__) {
+                return null;
+            }
+
+            if (!syncStyle) {
+                createSyncStyle();
+            }
+
+            syncStylePositionWatcher && syncStylePositionWatcher.stop();
+            insertStyle();
+            syncStyle!.textContent = cssText;
+
+            if (syncStylePositionWatcher) {
+                syncStylePositionWatcher.run();
+            } else if (inMode === 'next') {
+                syncStylePositionWatcher = watchForNodePosition(syncStyle!, 'prev-sibling', () => {
+                    forceRenderStyle = true;
+                    buildOverrides();
+                });
+            }
+
+            return syncStyle!.sheet;
+        }
+
         function buildOverrides() {
             const force = forceRenderStyle;
             forceRenderStyle = false;
             sheetModifier.modifySheet({
                 prepareSheet: prepareOverridesSheet,
+                setSheetText: __PLUS__ ? undefined : setOverridesSheetText,
                 sourceCSSRules: rules!,
                 theme,
                 ignoreImageAnalysis,
